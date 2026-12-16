@@ -24,6 +24,7 @@ import os
 import sys
 import json
 import logging
+import threading
 from datetime import datetime
 from typing import Optional, Dict, Tuple
 
@@ -45,6 +46,37 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger(__name__)
+
+
+# Every character that str.splitlines() treats as a line boundary, mapped to a
+# printable escape sequence. Untrusted text run through _sanitize_for_log()
+# stays inside a single log record and cannot forge additional entries
+# (CWE-117: Improper Output Neutralization for Logs).
+_LOG_LINE_BOUNDARIES = str.maketrans({
+    '\n': r'\n',
+    '\r': r'\r',
+    '\v': r'\v',
+    '\f': r'\f',
+    '\x1c': r'\x1c',
+    '\x1d': r'\x1d',
+    '\x1e': r'\x1e',
+    '\x85': r'\x85',
+    '\u2028': r'\u2028',
+    '\u2029': r'\u2029',
+})
+
+
+def _sanitize_for_log(value) -> str:
+    """Return *value* as text confined to a single log record.
+
+    Data from untrusted sources (e.g. an API response body) may contain
+    line-break characters that would let it break out of its own log entry
+    and inject attacker-chosen lines into the audit log. Escaping every
+    line-boundary character keeps the value inside the record it was
+    logged in. Non-string values are stringified first so callers never
+    fail on None or other unexpected types.
+    """
+    return str(value).translate(_LOG_LINE_BOUNDARIES)
 
 
 class FileManagementAgent:
@@ -82,6 +114,50 @@ class FileManagementAgent:
         self.operations_log.append(log_entry)
         logger.info(f"Operation: {operation} - Status: {status}")
     
+    def _get_with_total_timeout(self, url: str) -> "requests.Response":
+        """
+        Perform a GET request with a hard bound on total elapsed time.
+
+        requests' `timeout` parameter bounds connection setup and each
+        individual socket read, but NOT the total request duration: a peer
+        that dribbles the response one byte at a time, with each gap just
+        below the read timeout, can keep the call alive indefinitely and
+        stall this agent. Run the request in a daemon worker thread and
+        bound how long we wait for it; if the deadline passes, abandon the
+        request and report a timeout.
+
+        Args:
+            url: URL to request
+
+        Returns:
+            The requests.Response object
+
+        Raises:
+            requests.Timeout: If total request time exceeds API_TIMEOUT
+            Exception: Whatever requests itself raised, re-raised unchanged
+        """
+        outcome: Dict[str, object] = {}
+
+        def _do_get():
+            try:
+                outcome["response"] = requests.get(url, timeout=self.API_TIMEOUT)
+            except Exception as exc:
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=_do_get, daemon=True)
+        worker.start()
+        worker.join(self.API_TIMEOUT)
+        if worker.is_alive():
+            # The request overran the total-time budget; abandon it. The
+            # daemon worker terminates on its own when the per-read timeout
+            # fires or the peer closes the connection, and cannot block
+            # interpreter exit.
+            raise requests.Timeout(
+                f"Total request time exceeded {self.API_TIMEOUT} seconds")
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["response"]
+
     def get_file_from_api(self, file_id: int) -> Tuple[bool, Optional[str], Optional[str]]:
         """
         Retrieve file contents from API endpoint.
@@ -104,7 +180,7 @@ class FileManagementAgent:
                 return True, "DRY_RUN_CONTENT", None
             
             # Make API request
-            response = requests.get(url, timeout=self.API_TIMEOUT)
+            response = self._get_with_total_timeout(url)
             
             # Check response status
             if response.status_code != 200:
@@ -156,7 +232,7 @@ class FileManagementAgent:
             Tuple of (success, error_message)
         """
         operation = "delete_file_mcp"
-        logger.info(f"Attempting to delete file via MCP: {filename}")
+        logger.info(f"Attempting to delete file via MCP: {_sanitize_for_log(filename)}")
         
         # Validate filename
         if not filename or not isinstance(filename, str):
@@ -172,14 +248,14 @@ class FileManagementAgent:
         
         try:
             if self.dry_run:
-                logger.info(f"DRY RUN: Would call MCP deleteFile('{filename}')")
+                logger.info(f"DRY RUN: Would call MCP deleteFile('{_sanitize_for_log(filename)}')")
                 self.log_operation(operation, "simulated", {"filename": filename})
                 return True, None
             
             # NOTE: Actual MCP tool call would go here
             # This is a placeholder - actual implementation requires MCP server connection
             logger.warning("MCP tool not available - simulating call")
-            logger.info(f"Would call: deleteFile(fileName='{filename}')")
+            logger.info(f"Would call: deleteFile(fileName='{_sanitize_for_log(filename)}')")
             
             self.log_operation(operation, "simulated", {
                 "filename": filename,
@@ -215,7 +291,7 @@ class FileManagementAgent:
                 return True, None
             
             # Make API request
-            response = requests.get(url, timeout=self.API_TIMEOUT)
+            response = self._get_with_total_timeout(url)
             
             # Check response status
             if response.status_code != 200:
@@ -271,7 +347,7 @@ class FileManagementAgent:
         else:
             logger.info(f"Successfully retrieved file (length: {len(content) if content else 0} bytes)")
             if content and not self.dry_run:
-                logger.info(f"File content preview: {content[:100]}...")
+                logger.info(f"File content preview: {_sanitize_for_log(content[:100])}...")
         
         # Step 2: Delete file via MCP
         logger.info("\nStep 2: Deleting file via MCP...")
